@@ -1,0 +1,33 @@
+diff --git a/src/NativeMetal/NativeAdrenoMetalPlugin.mm b/src/NativeMetal/NativeAdrenoMetalPlugin.mm
+--- a/src/NativeMetal/NativeAdrenoMetalPlugin.mm
++++ b/src/NativeMetal/NativeAdrenoMetalPlugin.mm
+@@ -555,7 +555,28 @@
+             // kernel's table, 0x8000|(a<<7)|b appends two characters. Rows are at most 90 characters; 48 rows.
+             for (;;) {
+                 static char table[6144];
+-                native_bridge_metal_telemetry(table, sizeof table);
++                using Probe = bool (*)(uint64_t *, uint32_t);
++                static Probe probe = []() -> Probe {
++                    char path[1024];
++                    if (!turnip::libraryPath(path, sizeof path)) return nullptr;
++                    void *handle = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
++                    return handle ? reinterpret_cast<Probe>(dlsym(handle, "picasso_tu_get_stats")) : nullptr;
++                }();
++                uint64_t counts[9] = {};
++                size_t prefix = 0;
++                if (probe && probe(counts, 9)) {
++                    prefix = (size_t)snprintf(table, sizeof table,
++                        "TU sys=%llu gmem=%llu dbg=%llu fb=%llu bar=%llu other=%llu\n"
++                        "TD draws=%llu ordered=%llu texloop=%llu\n",
++                        (unsigned long long)counts[0], (unsigned long long)counts[1],
++                        (unsigned long long)counts[2], (unsigned long long)counts[3],
++                        (unsigned long long)counts[4], (unsigned long long)counts[5],
++                        (unsigned long long)counts[6], (unsigned long long)counts[7],
++                        (unsigned long long)counts[8]);
++                } else {
++                    prefix = (size_t)snprintf(table, sizeof table, "TU probe unavailable\n");
++                }
++                native_bridge_metal_telemetry(table + prefix, sizeof table - prefix);
+                 unsigned row = 0;
+                 for (char *line = table; *line && row < 48;) {
+                     char *end = strchr(line, '\n');

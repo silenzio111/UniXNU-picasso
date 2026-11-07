@@ -1,0 +1,42 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -765,13 +765,6 @@
+    return darwin_sync_wait_impl(device, s, abs_timeout_ns, false);
+ }
+ 
+-/* From darwin_queue_submit, under device->submit_mutex: a wait that must be let another submission post. */
+-static VkResult
+-darwin_sync_wait_submitting(struct tu_device *device, struct vk_darwin_sync *s, uint64_t abs_timeout_ns)
+-{
+-   return darwin_sync_wait_impl(device, s, abs_timeout_ns, true);
+-}
+-
+ static VkResult
+ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wait_value,
+                     enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
+@@ -892,12 +885,20 @@
+    struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
+    struct tu_device *dev = queue->device;
+ 
+-   /* The kernel client has one ring and no GPU-side waits: wait on the CPU before submitting. */
++   /* Picasso's A620 uses one kernel FIFO. The preceding job ends with
++    * CACHE_FLUSH_TS; Turnip primary command buffers begin with CACHE_INVALIDATE
++    * and WFI, and end by cleaning CCU. A submitted dependency is ordered by
++    * that FIFO, without a CPU completion wait. Unlike A740 this does not rely
++    * on the kernel's A7xx framed prologue.
++    *
++    * tu_queue_submit holds submit_mutex. Release it while an unresolved sync
++    * waits for its producer to submit, then recheck under the same mutex. CPU
++    * fence waits below retain their completion semantics.
++    */
+    for (uint32_t i = 0; i < wait_count; i++) {
+       struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
+-      VkResult result = darwin_sync_wait_submitting(dev, s, UINT64_MAX);
+-      if (result != VK_SUCCESS)
+-         return vk_device_set_lost(&dev->vk, "wait before submit failed");
++      while (s->state == DARWIN_SYNC_UNSIGNALED)
++         pthread_cond_wait(&dev->timeline_cond, &dev->submit_mutex);
+    }
+ 
+    uint32_t fence = 0;

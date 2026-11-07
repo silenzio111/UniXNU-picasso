@@ -1,0 +1,63 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -27,6 +27,26 @@
+ #include "tu_subsampled_image.h"
+ #include "tu_tile_config.h"
+ #include "tu_tracepoints.h"
++
++// Diagnostic variant only: CPU-recorded render paths, not displayed frames.
++static uint64_t picasso_tu_stats[9];
++static void picasso_tu_count(unsigned index)
++{
++   __atomic_fetch_add(&picasso_tu_stats[index], 1, __ATOMIC_RELAXED);
++}
++
++extern "C" __attribute__((visibility("default")))
++bool picasso_tu_get_stats(uint64_t *out, uint32_t count);
++
++extern "C" __attribute__((visibility("default")))
++bool picasso_tu_get_stats(uint64_t *out, uint32_t count)
++{
++   if (!out || count != 9)
++      return false;
++   for (unsigned i = 0; i < 9; ++i)
++      out[i] = __atomic_load_n(&picasso_tu_stats[i], __ATOMIC_RELAXED);
++   return true;
++}
+ 
+ enum tu_cmd_buffer_status {
+    TU_CMD_BUFFER_STATUS_IDLE = 0,
+@@ -4050,10 +4070,19 @@
+    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
+ 
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
++   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++   picasso_tu_count(sysmem ? 0 : 1);
++   if (sysmem) {
++      const char *reason = cmd_buffer->state.rp.gmem_disable_reason;
++      unsigned category = 5;
++      if (reason && !strcmp(reason, "TU_DEBUG(SYSMEM)")) category = 2;
++      else if (reason && strstr(reason, "feedback_loop_layout")) category = 3;
++      else if (reason && !strcmp(reason, "Non-framebuffer-space barrier")) category = 4;
++      picasso_tu_count(category);
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+-   else
++   } else {
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
++   }
+ }
+ 
+ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+@@ -8327,6 +8356,10 @@
+       dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
+    }
+ 
++   picasso_tu_count(6);
++   if (cmd->state.pipeline_sysmem_single_prim_mode) picasso_tu_count(7);
++   if (cmd->state.pipeline_disable_gmem) picasso_tu_count(8);
++
+    /* Primitive restart value works in non-indexed draws, we have to disable
+     * prim restart for such draws since we may read stale restart index.
+     */

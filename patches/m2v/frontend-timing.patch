@@ -1,0 +1,76 @@
+diff --git a/src/NativeMetal/NativeBridgeMetalFrontend.mm b/src/NativeMetal/NativeBridgeMetalFrontend.mm
+--- a/src/NativeMetal/NativeBridgeMetalFrontend.mm
++++ b/src/NativeMetal/NativeBridgeMetalFrontend.mm
+@@ -51,13 +51,15 @@
+ struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};
+  void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}}};
+ static Timed gTimePipeline,gTimeLibrary,gTimeFunction,gTimeEncodeToCommit;
++static Timed gTimeGpu;
++static std::atomic<uint64_t> gMsaaPasses,gMaxSamples;
+ static Timed gTimeWaitScheduled,gTimeWaitCompleted;
+ static Timed gTimeResourceWait;
+ static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
+ static Timed gTimeSurfaceFlush;
+ static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
+ struct EncodedWork {uint32_t passes,draws,dispatches,blits,xrPasses,xrLoadPasses,pipelineBinds,pipelineSwitches;uint64_t pixels,fragPixels;};
+-struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
++struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0,gpuUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
+ static CommitRecord gCommitRing[32];
+ static std::mutex gCommitLock;
+ static std::mutex gProblemLock;
+@@ -1092,6 +1094,10 @@
+   id<MTLTexture> first=d.colorAttachments[0].texture;
+   if(first) {
+    const uint64_t pixels=(uint64_t)first.width*first.height;
++   const uint64_t samples=first.sampleCount;
++   if(samples>1)gMsaaPasses++;
++   uint64_t seenSamples=gMaxSamples.load();
++   while(samples>seenSamples && !gMaxSamples.compare_exchange_weak(seenSamples,samples)){}
+    gPasses++;gPassPixels+=pixels;encodedWork.passes++;encodedWork.pixels+=pixels;
+    /* The runtime's unused-bits load pass is recorded for a render pass whose color 0 is an extended-range 10-bit
+     * format with Load; per command buffer, count those passes (552/553 BGRA10_XR(_sRGB), 554/555 BGR10_XR(_sRGB))
+@@ -1248,13 +1254,24 @@
+ static void completed(void *context) {
+  gCompleted++;
+  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
++ // Runtime timestamps are already read at completion. On Turnip the uncalibrated
++ // clock still gives an exact duration; absolute start/end can be shifted by
++ // completion latency. The runtime announces host-derived fallback separately.
++ const double gpuStart=nmb_command_buffer_gpu_time(commandBuffer.handle,false);
++ const double gpuEnd=nmb_command_buffer_gpu_time(commandBuffer.handle,true);
++ uint64_t gpuUs=0;
++ if(gpuStart>0 && gpuEnd>=gpuStart) {
++  const uint64_t duration=(uint64_t)((gpuEnd-gpuStart)*1000000.0);
++  gpuUs=duration;gTimeGpu.count++;gTimeGpu.total+=duration;
++  uint64_t seen=gTimeGpu.slowest.load();while(duration>seen && !gTimeGpu.slowest.compare_exchange_weak(seen,duration)){}
++ }
+  {
+   const uint64_t took=nowUs()-commandBuffer.committedUs;
+   gTimeEncodeToCommit.count++;gTimeEncodeToCommit.total+=took;
+   uint64_t seen=gTimeEncodeToCommit.slowest.load();while(took>seen && !gTimeEncodeToCommit.slowest.compare_exchange_weak(seen,took)){}
+   std::lock_guard<std::mutex> lock(gCommitLock);
+   CommitRecord &r=gCommitRing[commandBuffer.commitIndex%32];
+-  if(r.index==commandBuffer.commitIndex)r.callbackUs=took;
++  if(r.index==commandBuffer.commitIndex){r.callbackUs=took;r.gpuUs=gpuUs;}
+  }
+  [commandBuffer finish];
+ }
+@@ -1986,6 +2003,9 @@
+   (unsigned long long)gTimeFunction.count.load(),ms(gTimeFunction.total.load()),ms(gTimeFunction.slowest.load()));
+  row("G commit-to-complete n=%llu total=%llums max=%llums mean=%lluus",(unsigned long long)gTimeEncodeToCommit.count.load(),ms(gTimeEncodeToCommit.total.load()),
+   ms(gTimeEncodeToCommit.slowest.load()),(unsigned long long)(gTimeEncodeToCommit.count.load()?gTimeEncodeToCommit.total.load()/gTimeEncodeToCommit.count.load():0));
++ row("GT n=%llu total=%lluus max=%lluus msaa_passes=%llu samples_max=%llu",
++  (unsigned long long)gTimeGpu.count.load(),(unsigned long long)gTimeGpu.total.load(),
++  (unsigned long long)gTimeGpu.slowest.load(),(unsigned long long)gMsaaPasses.load(),(unsigned long long)gMaxSamples.load());
+  row("J scheduled wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeWaitScheduled.count.load(),ms(gTimeWaitScheduled.total.load()),ms(gTimeWaitScheduled.slowest.load()));
+  row("J completed wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()));
+  row("J resource wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeResourceWait.count.load(),ms(gTimeResourceWait.total.load()),ms(gTimeResourceWait.slowest.load()));
+@@ -2026,7 +2046,7 @@
+    if(r.index!=newest-k)continue;
+    row("K%u t=%llu.%03llus rp%u dr%u kpx%llu fkg%llu cs%u bl%u xr%u xl%u pb%u ps%u ctc=%lluus",r.index,(unsigned long long)(r.committedUs/1000000),(unsigned long long)((r.committedUs/1000)%1000),
+     r.work.passes,r.work.draws,(unsigned long long)(r.work.pixels>>10),(unsigned long long)(r.work.fragPixels>>10),r.work.dispatches,r.work.blits,r.work.xrPasses,r.work.xrLoadPasses,r.work.pipelineBinds,r.work.pipelineSwitches,(unsigned long long)r.callbackUs);
+-   if(k<4)row("E%u age=%lluus scheduled=%lldus",r.index,(unsigned long long)r.ageUs,(long long)r.scheduledUs);
++   row("E%u age=%lluus scheduled=%lldus gpu=%lluus",r.index,(unsigned long long)r.ageUs,(long long)r.scheduledUs,(unsigned long long)r.gpuUs);
+   }
+  }
+  return at;

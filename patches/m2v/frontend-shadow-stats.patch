@@ -1,0 +1,14 @@
+diff --git a/src/NativeMetal/NativeBridgeMetalFrontend.mm b/src/NativeMetal/NativeBridgeMetalFrontend.mm
+--- a/src/NativeMetal/NativeBridgeMetalFrontend.mm
++++ b/src/NativeMetal/NativeBridgeMetalFrontend.mm
+@@ -1998,6 +1998,10 @@
+   (unsigned long long)gSurfaceImportsReleased.load(),(unsigned long long)gSurfaceImportsMade.load());
+  // The runtime's VkPipeline makings (the creation log, METAL2VULKAN_LOG_PIPELINES; they happen at draws, not at the state's creation) and
+  // its shader cache: where the driver's compile time goes.
++ uint64_t textureWork[4]={};
++ if(gDevice && nmb_device_texture_stats(gDevice,textureWork))
++  row("H alias=%llu textures=%llu copies=%llu back_kpx=%llu",(unsigned long long)textureWork[0],
++   (unsigned long long)textureWork[1],(unsigned long long)textureWork[2],(unsigned long long)(textureWork[3]>>10));
+  uint64_t work[10]={};
+  if(gDevice && nmb_device_work_stats(gDevice,work)) {
+   row("V vkpipe n=%llu total=%llums max=%llums waited=%llums failed=%llu",

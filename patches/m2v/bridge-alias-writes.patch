@@ -1,0 +1,60 @@
+diff --git a/NativeMetalObjects.rs b/NativeMetalObjects.rs
+--- a/NativeMetalObjects.rs
++++ b/NativeMetalObjects.rs
+@@ -138,6 +138,13 @@
+     FUNCTION_CONSTANT_AIR.as_ptr() as *const c_void
+ }
+ 
++// This policy is valid only for compositor surfaces whose row padding is unused.
++// Keep it opt-in, and on sysmem until GMEM tile-edge writes are qualified.
++fn picasso_alias_writes() -> bool {
++    std::env::var("NATIVE_METAL_ALIAS_WRITES").is_ok_and(|value| value == "1")
++        && std::env::var("TU_DEBUG").is_ok_and(|flags| flags.split(',').any(|flag| flag == "sysmem"))
++}
++
+ // ---- device ----
+ 
+ pub struct NmbDevice(Device, std::sync::OnceLock<PrivateProperties>, std::sync::Mutex<()>);
+@@ -164,6 +171,9 @@
+         options.metal_level = Some(MetalLevel::NEWEST);
+         options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+         options.messages = Some(MessageSink::new(observe_message));
++        if picasso_alias_writes() {
++            options.policy.padded_reads = metal2vulkan::device::PaddedReadsPolicy::AliasWrites;
++        }
+         Ok(boxed(NmbDevice(Device::system_default_with(&options).map_err(e("device"))?, std::sync::OnceLock::new(), std::sync::Mutex::new(()))))
+     })
+ }
+@@ -226,6 +236,20 @@
+         out[7] = cache.hits;
+         out[8] = cache.misses;
+         out[9] = cache.writes;
++        Ok(true)
++    })
++}
++
++/// The paired experiment's policy and actual planned shadow-copy work.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_texture_stats(device: *const NmbDevice, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() { return Err("null texture stats".into()); }
++        let w = get(device)?.0.work_counts();
++        // SAFETY: the header requires four writable words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, 4) };
++        out.copy_from_slice(&[u64::from(picasso_alias_writes()), w.shadowed_textures,
++                              w.shadow_copies, w.shadow_texels_copied_back]);
+         Ok(true)
+     })
+ }
+diff --git a/NativeMetalObjects.h b/NativeMetalObjects.h
+--- a/NativeMetalObjects.h
++++ b/NativeMetalObjects.h
+@@ -39,6 +39,8 @@
+ uint64_t nmb_device_max_buffer_length(const NmbDevice *);
+ // Pipeline makings (count, total us, longest us, waited us, failed), sink messages (info, warning+), shader cache hits/misses/writes.
+ bool nmb_device_work_stats(const NmbDevice *, uint64_t out[10]);
++// Four words: alias policy enabled, shadow textures, planned copies, texels copied back.
++bool nmb_device_texture_stats(const NmbDevice *, uint64_t out[4]);
+ /* Artifact lookups and driver pipeline records are separate cache layers. */
+ struct NmbShaderCacheStats {
+     uint64_t hits, misses, rejected, read_failures, writes, write_failures, evictions;

@@ -1,0 +1,141 @@
+diff --git a/src/freedreno/vulkan/tu_tracepoints.py b/src/freedreno/vulkan/tu_tracepoints.py
+--- a/src/freedreno/vulkan/tu_tracepoints.py
++++ b/src/freedreno/vulkan/tu_tracepoints.py
+@@ -70,6 +70,7 @@
+ 
+     Tracepoint('start_{0}'.format(name),
+                toggle_name=toggle_name,
++               tp_type='u_tracepoint_type_begin_range',
+                args=args,
+                tp_struct=tp_struct,
+                tp_perfetto='tu_perfetto_start_{0}'.format(name) if queue_tp else None,
+@@ -77,6 +78,7 @@
+                tp_markers='tu_cs_trace_start' if marker_tp else None)
+     Tracepoint('end_{0}'.format(name),
+                toggle_name=toggle_name,
++               tp_type='u_tracepoint_type_end_range',
+                args=end_args,
+                tp_struct=end_tp_struct,
+                tp_perfetto='tu_perfetto_end_{0}'.format(name),
+diff --git a/src/util/perf/u_trace.c b/src/util/perf/u_trace.c
+--- a/src/util/perf/u_trace.c
++++ b/src/util/perf/u_trace.c
+@@ -24,6 +24,7 @@
+ #include "u_trace.h"
+ 
+ #include <inttypes.h>
++#include <pthread.h>
+ 
+ #include "util/list.h"
+ #include "util/u_call_once.h"
+@@ -34,6 +35,42 @@
+ #include "u_trace_priv.h"
+ 
+ #define TIMESTAMP_BUF_SIZE 0x1000
++
++/* Diagnostic-only inclusive GPU range totals after fence completion. */
++static uint64_t picasso_trace_stats[24];
++bool __attribute__((visibility("default"))) picasso_trace_get_stats(uint64_t *out, uint32_t count);
++bool __attribute__((visibility("default"))) picasso_trace_get_stats(uint64_t *out, uint32_t count)
++{
++   if (!out || count != 24) return false;
++   for (unsigned i = 0; i < 24; ++i)
++      out[i] = __atomic_load_n(&picasso_trace_stats[i], __ATOMIC_RELAXED);
++   return true;
++}
++static void picasso_trace_note(const char *name, uint64_t begin, uint64_t end)
++{
++   if (!begin || !end || end < begin) {
++      __atomic_fetch_add(&picasso_trace_stats[18], 1, __ATOMIC_RELAXED);
++      return;
++   }
++   unsigned slot;
++   if (!strcmp(name, "start_render_pass")) slot = 0;
++   else if (!strcmp(name, "start_draw_ib_sysmem")) slot = 2;
++   else if (!strcmp(name, "start_draw_ib_gmem")) slot = 4;
++   else if (!strncmp(name, "start_copy_", 11) || !strcmp(name, "start_blit_image")) slot = 6;
++   else if (!strcmp(name, "start_binning_ib") || !strcmp(name, "start_concurrent_binning_ib")) slot = 8;
++   else if (!strcmp(name, "start_gmem_load")) slot = 10;
++   else if (!strcmp(name, "start_gmem_store")) slot = 12;
++   else if (!strcmp(name, "start_cmd_buffer")) slot = 14;
++   else if (strstr(name, "clear")) slot = 16;
++   else if (!strcmp(name, "start_compute") || !strcmp(name, "start_compute_indirect")) slot = 20;
++   else if (strstr(name, "resolve")) slot = 22;
++   else {
++      __atomic_fetch_add(&picasso_trace_stats[19], 1, __ATOMIC_RELAXED);
++      return;
++   }
++   __atomic_fetch_add(&picasso_trace_stats[slot], 1, __ATOMIC_RELAXED);
++   __atomic_fetch_add(&picasso_trace_stats[slot + 1], end - begin, __ATOMIC_RELAXED);
++}
+ 
+ struct u_trace_state {
+    util_once_flag once;
+@@ -61,6 +98,48 @@
+    uint32_t payload_size;
+    alignas(uint64_t) uint8_t payload[];
+ };
++
++/* Save the slowest completed compute's generated trace description. */
++static pthread_mutex_t picasso_compute_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint64_t picasso_compute_slowest;
++static char picasso_compute_description[640];
++bool __attribute__((visibility("default"))) picasso_trace_get_slow_compute(char *out, uint32_t size);
++bool __attribute__((visibility("default"))) picasso_trace_get_slow_compute(char *out, uint32_t size)
++{
++   if (!out || size < 2) return false;
++   pthread_mutex_lock(&picasso_compute_lock);
++   snprintf(out, size, "%s", picasso_compute_description);
++   pthread_mutex_unlock(&picasso_compute_lock);
++   return true;
++}
++static void picasso_trace_compute(const struct u_trace_event *event, uint64_t begin, uint64_t end)
++{
++   if (strcmp(event->tp->name, "start_compute") || !begin || end < begin ||
++       end - begin < 1000000 || !event->tp->print) return;
++   pthread_mutex_lock(&picasso_compute_lock);
++   if (end - begin > picasso_compute_slowest) {
++      char *text = NULL;
++      size_t bytes = 0;
++      FILE *stream = open_memstream(&text, &bytes);
++      if (stream) {
++         event->tp->print(stream, event->payload, NULL);
++         fclose(stream);
++         char line[560];
++         snprintf(line, sizeof line, "TC slow=%lluus %s",
++                  (unsigned long long)((end - begin) / 1000), text ? text : "");
++         size_t used = 0;
++         for (size_t i = 0; line[i] && used + 2 < sizeof picasso_compute_description; ++i) {
++            if (i && i % 80 == 0) picasso_compute_description[used++] = '\n';
++            picasso_compute_description[used++] = line[i] == '\n' ? ' ' : line[i];
++         }
++         picasso_compute_description[used++] = '\n';
++         picasso_compute_description[used] = 0;
++         picasso_compute_slowest = end - begin;
++         free(text);
++      }
++   }
++   pthread_mutex_unlock(&picasso_compute_lock);
++}
+ 
+ /**
+  * A "chunk" of trace-events and corresponding timestamp buffer.  As
+@@ -695,6 +774,8 @@
+             struct u_trace_begin_tracepoint *last_begin =
+                util_dynarray_last_ptr(&utctx->begin_tracepoints, struct u_trace_begin_tracepoint);
+ 
++            picasso_trace_note(((const struct u_trace_event *)last_begin->event)->tp->name, last_begin->timestamp_ns, timestamp);
++            picasso_trace_compute((const struct u_trace_event *)last_begin->event, last_begin->timestamp_ns, timestamp);
+             struct hash_table *ranges = &utctx->tracepoint_ranges;
+             util_dynarray_foreach(&utctx->begin_tracepoints, struct u_trace_begin_tracepoint, begin) {
+                const struct u_trace_event *begin_event = begin->event;
+@@ -783,8 +864,7 @@
+ 
+       if (utctx->enabled_traces & U_TRACE_TYPE_RANGES) {
+          utctx->accumulated_frame_count++;
+-         fprintf(stderr, "TRACEPOINT RANGE STATS:\n");
+-         print_ranges(utctx, &utctx->tracepoint_ranges, 0);
++         /* The Picasso diagnostic publishes totals through gpu-table. */
+       }
+    }
+ }

@@ -1,0 +1,36 @@
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert.rs b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+index c6cbb47..92f1b23 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+@@ -590,7 +590,13 @@ impl Cx {
+         row: Value,
+         index: Value,
+     ) -> BResult<Value> {
+-        let unit_index = f.binary(BinOp::UDiv, index, held.per)?;
++        // Every supported layout holds one code, or three packed 10-bit codes.
++        // Keep the divisor literal so mobile GPUs need no per-lane integer
++        // reciprocal sequence for every one of the nine plane reads.
++        let three = self.uint(f, 3)?;
++        let packed_index = f.binary(BinOp::UDiv, index, three)?;
++        let packed = f.binary(BinOp::IEqual, held.per, three)?;
++        let unit_index = f.select(packed, packed_index, index)?;
+         let first = f.binary(BinOp::IMul, unit_index, held.per)?;
+         let k = f.binary(BinOp::ISub, index, first)?;
+         let offset = f.binary(BinOp::IMul, unit_index, held.unit)?;
+@@ -847,7 +853,15 @@ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
+                 let wide = f.binary(BinOp::ShiftLeftLogical, luma, fifteen)?;
+                 let half = f.binary(BinOp::ShiftRightLogical, max, one)?;
+                 let wide = f.binary(BinOp::IAdd, wide, half)?;
+-                let quotient = f.binary(BinOp::UDiv, wide, max)?;
++                // max is 255 for eight-bit codes or 1023 for ten-bit codes.
++                // Both divisions stay exact; literal divisors lower to bounded
++                // multiply/shift sequences instead of a runtime reciprocal.
++                let eight_max = cx.uint(f, 255)?;
++                let ten_max = cx.uint(f, 1023)?;
++                let eight_q = f.binary(BinOp::UDiv, wide, eight_max)?;
++                let ten_q = f.binary(BinOp::UDiv, wide, ten_max)?;
++                let is_eight = f.binary(BinOp::IEqual, max, eight_max)?;
++                let quotient = f.select(is_eight, eight_q, ten_q)?;
+                 let full_term = f.binary(BinOp::ShiftLeftLogical, quotient, eight)?;
+                 let is_full = f.binary(BinOp::INotEqual, full, zero)?;
+                 let l = f.select(is_full, full_term, video)?;

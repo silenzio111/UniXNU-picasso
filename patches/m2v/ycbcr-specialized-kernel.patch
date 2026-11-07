@@ -1,0 +1,395 @@
+diff --git a/crates/metal2vulkan-runtime/src/owned_kernel.rs b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+index d2968cf..574e790 100644
+--- a/crates/metal2vulkan-runtime/src/owned_kernel.rs
++++ b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+@@ -23,7 +23,7 @@ use crate::shader_cache::driver::Making;
+ use ash::vk;
+ use metal2vulkan::bind::{
+     BlockDecode, CompressedBlit, MipmapFilterKernel, RewritePhase, RewriteProgram, TexelWords,
+-    YCbCrOutput,
++    YCbCrCodes, YCbCrMatrix, YCbCrPlanes, YCbCrRange,
+ };
+ use metal2vulkan::metal::format::ExtendedRange;
+ use std::collections::HashMap;
+@@ -75,7 +75,7 @@ pub(super) enum OwnedModule {
+     /// `bind::ycbcr_convert_module`: a YCbCr texture's texels converted from its surface's two
+     /// planes into its image (`ycbcr.rs`), which it binds as a storage image: converted values,
+     /// or (`YCbCrOutput::Codes`) the packed codes.
+-    YCbCrConvert(YCbCrOutput),
++    YCbCrConvert(YCbCrCodes, YCbCrRange, YCbCrMatrix, bool),
+     /// `bind::two_plane_texels_module`: a heap's two-plane extended-range texture's texels moved
+     /// between its image and its two planes in the heap's bytes (`texture/heap_two_planes.rs`).
+     TwoPlaneTexels,
+@@ -129,7 +129,7 @@ impl OwnedModule {
+     /// The module's storage-image bindings, which come after its sampled images.
+     fn storage_images(self) -> u32 {
+         match self {
+-            OwnedModule::YCbCrConvert(_) | OwnedModule::YCbCrWrite => 1,
++            OwnedModule::YCbCrConvert(..) | OwnedModule::YCbCrWrite => 1,
+             OwnedModule::ExtendedShadowLoad(_) => 2,
+             _ => 0,
+         }
+@@ -207,10 +207,20 @@ impl OwnedModule {
+                     .map_err(Error::Compile)?;
+                 Ok((module.spirv.to_vec(), 5, 0))
+             }
+-            OwnedModule::YCbCrConvert(output) => {
+-                let module =
+-                    metal2vulkan::bind::ycbcr_convert_module(device.compile_device(), output)
+-                        .map_err(Error::Compile)?;
++            OwnedModule::YCbCrConvert(codes, range, matrix, aligned) => {
++                // Only the alignment class is cached, never addresses or dimensions.
++                let planes = YCbCrPlanes::new(
++                    [0; 2],
++                    [0; 2],
++                    [u32::from(!aligned), 0],
++                    (range, matrix),
++                    codes,
++                );
++                let module = metal2vulkan::bind::ycbcr_convert_module_specialized(
++                    device.compile_device(),
++                    &planes,
++                )
++                .map_err(Error::Compile)?;
+                 Ok((module.spirv.to_vec(), 2, 0))
+             }
+             OwnedModule::RotateTexels => {
+@@ -332,7 +342,7 @@ pub(super) struct OwnedKernels {
+     plane_copy: Option<OwnedKernel>,
+     index_rewrites: HashMap<(RewriteProgram, RewritePhase), OwnedKernel>,
+     rotate_texels: Option<OwnedKernel>,
+-    ycbcr_converts: HashMap<YCbCrOutput, OwnedKernel>,
++    ycbcr_converts: HashMap<(YCbCrCodes, YCbCrRange, YCbCrMatrix, bool), OwnedKernel>,
+     two_plane_texels: Option<OwnedKernel>,
+     plane_bytes_copy: Option<OwnedKernel>,
+     ycbcr_write: Option<OwnedKernel>,
+@@ -392,7 +402,10 @@ impl OwnedKernels {
+             OwnedModule::IndexRewrite(program, phase) => {
+                 self.index_rewrites.get(&(program, phase)).copied()
+             }
+-            OwnedModule::YCbCrConvert(output) => self.ycbcr_converts.get(&output).copied(),
++            OwnedModule::YCbCrConvert(codes, range, matrix, aligned) => self
++                .ycbcr_converts
++                .get(&(codes, range, matrix, aligned))
++                .copied(),
+             OwnedModule::UnusedBits(form, words) => self.unused_bits.get(&(form, words)).copied(),
+             OwnedModule::CompressedBlit(rule) => self.compressed_blits.get(&rule).copied(),
+             OwnedModule::ExtendedShadowLoad(form) => self.extended_shadow_loads.get(&form).copied(),
+@@ -410,8 +423,9 @@ impl OwnedKernels {
+             OwnedModule::IndexRewrite(program, phase) => {
+                 self.index_rewrites.insert((program, phase), kernel);
+             }
+-            OwnedModule::YCbCrConvert(output) => {
+-                self.ycbcr_converts.insert(output, kernel);
++            OwnedModule::YCbCrConvert(codes, range, matrix, aligned) => {
++                self.ycbcr_converts
++                    .insert((codes, range, matrix, aligned), kernel);
+             }
+             OwnedModule::UnusedBits(form, words) => {
+                 self.unused_bits.insert((form, words), kernel);
+@@ -447,7 +461,7 @@ impl OwnedKernels {
+             OwnedModule::ShadowMerge => &mut self.shadow_merge,
+             OwnedModule::MipmapFilter(_)
+             | OwnedModule::IndexRewrite(..)
+-            | OwnedModule::YCbCrConvert(_)
++            | OwnedModule::YCbCrConvert(..)
+             | OwnedModule::UnusedBits(..)
+             | OwnedModule::CompressedBlit(_)
+             | OwnedModule::ExtendedShadowLoad(_)
+diff --git a/crates/metal2vulkan/src/bind/mod.rs b/crates/metal2vulkan/src/bind/mod.rs
+index 27a2797..0bb07a8 100644
+--- a/crates/metal2vulkan/src/bind/mod.rs
++++ b/crates/metal2vulkan/src/bind/mod.rs
+@@ -270,7 +270,7 @@ pub use visibility_resolve::{
+     visibility_resolve_module, VisibilityResolve, VisibilityResolveModule,
+ };
+ pub use ycbcr_convert::{
+-    ycbcr_convert_module, ycbcr_read, ycbcr_texel, YCbCrCodes, YCbCrConvertModule, YCbCrMatrix,
++    ycbcr_convert_module, ycbcr_convert_module_specialized, ycbcr_read, ycbcr_texel, YCbCrCodes, YCbCrConvertModule, YCbCrMatrix,
+     YCbCrOutput, YCbCrPlanes, YCbCrRange,
+ };
+ pub use ycbcr_write::{ycbcr_store, ycbcr_write, ycbcr_write_module, YCbCrWriteModule};
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert.rs b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+index c6cbb47..b93cff7 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+@@ -617,6 +617,39 @@ impl Cx {
+         f.binary(BinOp::BitwiseAnd, code, held.max)
+     }
+ 
++    /// Both codes of an aligned unpacked chroma pair share one 32-bit word.
++    /// Alignment is part of the owned-kernel key, not a promise about all surfaces.
++    fn chroma_pair(
++        &self,
++        f: &mut FunctionBuilder<'_>,
++        row: Value,
++        x: Value,
++        codes: YCbCrCodes,
++    ) -> BResult<[Value; 2]> {
++        let two = self.uint(f, 2)?;
++        let row_word = f.binary(BinOp::ShiftRightLogical, row, two)?;
++        let (word_offset, lane) = if codes.bytes == 1 {
++            let word = f.binary(BinOp::ShiftRightLogical, x, self.one)?;
++            let half = f.binary(BinOp::BitwiseAnd, x, self.one)?;
++            let four = self.uint(f, 4)?;
++            (word, f.binary(BinOp::ShiftLeftLogical, half, four)?)
++        } else {
++            (x, self.zero)
++        };
++        let index = f.binary(BinOp::IAdd, row_word, word_offset)?;
++        let p = f.access_chain(self.bytes, &[self.zero, index])?;
++        let word = f.load(p, MemAccess::default())?;
++        let max = self.uint(f, codes.max())?;
++        let mut pair = [self.zero; 2];
++        for (component, value) in pair.iter_mut().enumerate() {
++            let shift = self.uint(f, codes.first_shift() + component as u32 * codes.bytes * 8)?;
++            let shift = f.binary(BinOp::IAdd, lane, shift)?;
++            let code = f.binary(BinOp::ShiftRightLogical, word, shift)?;
++            *value = f.binary(BinOp::BitwiseAnd, code, max)?;
++        }
++        Ok(pair)
++    }
++
+     /// The step of `1 / 8192` an sRGB format reads for the converted sum's step `q` (at most
+     /// 8192), by the knots of `table` ([`srgb_step`]): `i = min(q >> 4, 511)`, `f = q - 16 i`,
+     /// and `n = 16 K[i] + (K[i + 1] - K[i]) f` divided by 16 to nearest even.
+@@ -684,6 +717,14 @@ impl Cx {
+ /// [`ycbcr_convert_module`] serializes, which the CPU interpreter runs. Its bindings are the
+ /// symbols `IMAGE`, `SHAPE` and `BYTES` (the module docs).
+ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
++    typed_module_specialized(output, None)
++}
++
++/// Freeze immutable code layout and color interpretation, never dimensions or addresses.
++fn typed_module_specialized(
++    output: YCbCrOutput,
++    planes: Option<&YCbCrPlanes>,
++) -> BResult<TypedModule> {
+     let mut b = ModuleBuilder::new();
+     let u32_ = b.ty(Type::Int {
+         width: 32,
+@@ -734,7 +775,15 @@ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
+     let x = f.composite_extract(invocation, &[0])?;
+     let y = f.composite_extract(invocation, &[1])?;
+     let shape = f.module().global_value(shape)?;
++    let fixed_shape = planes.map(YCbCrConvertModule::shape);
+     let field = |f: &mut FunctionBuilder<'_>, index: u32| -> BResult<Value> {
++        if let Some(shape) = &fixed_shape {
++            if index >= word::FULL {
++                let at = index as usize * 4;
++                let value = u32::from_le_bytes(shape[at..at + 4].try_into().unwrap());
++                return cx.uint(f, value);
++            }
++        }
+         let index = cx.uint(f, index)?;
+         let p = f.access_chain(shape, &[zero, index])?;
+         f.load(p, MemAccess::default())
+@@ -770,6 +819,10 @@ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
+         max,
+     };
+     let image = f.module().global_value(image)?;
++    let paired_codes = planes.and_then(|p| {
++        (!p.codes.packed && matches!(p.codes.bytes, 1 | 2) && (p.chroma[0] | p.chroma[1]) & 3 == 0)
++            .then_some(p.codes)
++    });
+     let converted: ArmFn<'_, ()> = Box::new(move |f, _| {
+         // The luma code.
+         let row = f.binary(BinOp::IMul, y, luma_row)?;
+@@ -792,16 +845,24 @@ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
+             let row = f.binary(BinOp::IAdd, chroma_offset, row)?;
+             for (cx_, wx) in [(x0, wx), (x1, wx1)] {
+                 let weight = f.binary(BinOp::IMul, wx, wy)?;
+-                // The pair's Cb, code `2 x` of the row, and its Cr after it.
+-                let cb = f.binary(BinOp::ShiftLeftLogical, cx_, one)?;
+-                for (component, sum) in sums.iter_mut().enumerate() {
+-                    let index = match component {
+-                        0 => cb,
+-                        _ => f.binary(BinOp::IAdd, cb, one)?,
+-                    };
+-                    let code = cx.code(f, held, row, index)?;
+-                    let term = f.binary(BinOp::IMul, weight, code)?;
+-                    *sum = f.binary(BinOp::IAdd, *sum, term)?;
++                if let Some(codes) = paired_codes {
++                    let pair = cx.chroma_pair(f, row, cx_, codes)?;
++                    for (sum, code) in sums.iter_mut().zip(pair) {
++                        let term = f.binary(BinOp::IMul, weight, code)?;
++                        *sum = f.binary(BinOp::IAdd, *sum, term)?;
++                    }
++                } else {
++                    // Unaligned and packed layouts retain the general byte reader.
++                    let cb = f.binary(BinOp::ShiftLeftLogical, cx_, one)?;
++                    for (component, sum) in sums.iter_mut().enumerate() {
++                        let index = match component {
++                            0 => cb,
++                            _ => f.binary(BinOp::IAdd, cb, one)?,
++                        };
++                        let code = cx.code(f, held, row, index)?;
++                        let term = f.binary(BinOp::IMul, weight, code)?;
++                        *sum = f.binary(BinOp::IAdd, *sum, term)?;
++                    }
+                 }
+             }
+         }
+@@ -929,8 +990,22 @@ pub fn ycbcr_convert_module(
+     device: &Device,
+     output: YCbCrOutput,
+ ) -> Result<YCbCrConvertModule, Error> {
++    verified_module(device, typed_module(output)?)
++}
++
++/// Specialize immutable texture facts; dimensions, offsets and row pitches stay dynamic.
++pub fn ycbcr_convert_module_specialized(
++    device: &Device,
++    planes: &YCbCrPlanes,
++) -> Result<YCbCrConvertModule, Error> {
++    verified_module(
++        device,
++        typed_module_specialized(planes.codes.output, Some(planes))?,
++    )
++}
++
++fn verified_module(device: &Device, m: TypedModule) -> Result<YCbCrConvertModule, Error> {
+     let profile = device.profile();
+-    let m = typed_module(output)?;
+     let mut meter = Meter::new(&Budget::default());
+     crate::spirv::verify::verify(&m, profile, &mut meter)?;
+     let r = crate::spirv::serialize::serialize(m)?;
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert/tests.rs b/crates/metal2vulkan/src/bind/ycbcr_convert/tests.rs
+index f69f082..da797a3 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert/tests.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert/tests.rs
+@@ -2,8 +2,9 @@
+ //! measured to follow and against Metal's own reads of our probes' surfaces.
+ 
+ use super::{
+-    srgb_step, typed_module, ycbcr_read, ycbcr_texel, YCbCrCodes, YCbCrConvertModule, YCbCrMatrix,
+-    YCbCrOutput, YCbCrPlanes, YCbCrRange, BYTES, IMAGE, SHAPE, SRGB_KNOTS,
++    srgb_step, typed_module, typed_module_specialized, ycbcr_read, ycbcr_texel, YCbCrCodes,
++    YCbCrConvertModule, YCbCrMatrix, YCbCrOutput, YCbCrPlanes, YCbCrRange, BYTES, IMAGE, SHAPE,
++    SRGB_KNOTS,
+ };
+ use crate::metal::format::{ycbcr_format, ChromaSubsampling};
+ use crate::metal::PixelFormat;
+@@ -289,61 +290,71 @@ impl Surface {
+     /// one), or its code, both invocation orders alike; alpha checked to be 1.
+     fn converted(&self) -> Vec<[u16; 3]> {
+         let output = self.planes.codes.output;
+-        let m = typed_module(output).expect("module");
++        let modules = [
++            typed_module(output).expect("generic module"),
++            typed_module_specialized(output, Some(&self.planes)).expect("specialized module"),
++        ];
+         let [w, h] = self.planes.size;
+         let groups = [w, h].map(|n| n.div_ceil(YCbCrConvertModule::LOCAL_SIZE));
+         let mut runs = Vec::new();
+-        for order in [Order::Forward, Order::Reverse] {
+-            let part = |slot, bytes: Vec<u8>| Buffer {
+-                slot: Some(slot),
+-                address: None,
+-                bytes,
+-            };
+-            let shape = YCbCrConvertModule::shape(&self.planes);
+-            let res = Resources {
+-                buffers: vec![part(SHAPE, shape.to_vec()), part(BYTES, self.bytes.clone())],
+-                push: Vec::new(),
+-                spec: Default::default(),
+-            };
+-            let cfg = Config {
+-                order,
+-                workgroups: [groups[0], groups[1], 1],
+-                ..Config::default()
+-            };
+-            let image = Image::new(IMAGE, [w, h, 1], 1, 1, 1);
+-            let (outcome, images) = run_with_images(&m, &cfg, res, vec![image]).expect("run");
+-            assert_eq!(outcome.buffers[1], self.bytes, "the bytes are only read");
+-            let texels: Vec<[u16; 3]> = images[0]
+-                .texels
+-                .iter()
+-                .map(|t| match output {
+-                    YCbCrOutput::Codes => {
+-                        let (packed, bits) = (t[0], self.planes.codes.bits);
+-                        assert_eq!(packed >> (3 * bits), u32::MAX >> (3 * bits), "alpha 1");
+-                        std::array::from_fn(|c| {
+-                            ((packed >> (bits * c as u32)) & self.planes.codes.max()) as u16
+-                        })
+-                    }
+-                    YCbCrOutput::Converted | YCbCrOutput::Srgb => {
+-                        let grid = match output {
+-                            YCbCrOutput::Srgb => 8192.0,
+-                            _ => 2048.0,
+-                        };
+-                        assert_eq!(f32::from_bits(t[3]), 1.0, "alpha 1");
+-                        std::array::from_fn(|c| {
+-                            let v = f32::from_bits(t[c]) * grid;
+-                            assert!(
+-                                v == v.round() && (0.0..=grid).contains(&v),
+-                                "{v} off the grid"
+-                            );
+-                            v as u16
+-                        })
+-                    }
+-                })
+-                .collect();
+-            runs.push(texels);
++        for m in modules {
++            for order in [Order::Forward, Order::Reverse] {
++                let part = |slot, bytes: Vec<u8>| Buffer {
++                    slot: Some(slot),
++                    address: None,
++                    bytes,
++                };
++                let shape = YCbCrConvertModule::shape(&self.planes);
++                let res = Resources {
++                    buffers: vec![part(SHAPE, shape.to_vec()), part(BYTES, self.bytes.clone())],
++                    push: Vec::new(),
++                    spec: Default::default(),
++                };
++                let cfg = Config {
++                    order,
++                    workgroups: [groups[0], groups[1], 1],
++                    ..Config::default()
++                };
++                let image = Image::new(IMAGE, [w, h, 1], 1, 1, 1);
++                let (outcome, images) = run_with_images(&m, &cfg, res, vec![image]).expect("run");
++                assert_eq!(outcome.buffers[1], self.bytes, "the bytes are only read");
++                let texels: Vec<[u16; 3]> = images[0]
++                    .texels
++                    .iter()
++                    .map(|t| match output {
++                        YCbCrOutput::Codes => {
++                            let (packed, bits) = (t[0], self.planes.codes.bits);
++                            assert_eq!(packed >> (3 * bits), u32::MAX >> (3 * bits), "alpha 1");
++                            std::array::from_fn(|c| {
++                                ((packed >> (bits * c as u32)) & self.planes.codes.max()) as u16
++                            })
++                        }
++                        YCbCrOutput::Converted | YCbCrOutput::Srgb => {
++                            let grid = match output {
++                                YCbCrOutput::Srgb => 8192.0,
++                                _ => 2048.0,
++                            };
++                            assert_eq!(f32::from_bits(t[3]), 1.0, "alpha 1");
++                            std::array::from_fn(|c| {
++                                let v = f32::from_bits(t[c]) * grid;
++                                assert!(
++                                    v == v.round() && (0.0..=grid).contains(&v),
++                                    "{v} off the grid"
++                                );
++                                v as u16
++                            })
++                        }
++                    })
++                    .collect();
++                runs.push(texels);
++            }
++        }
++        for run in &runs[1..] {
++            assert_eq!(
++                runs[0], *run,
++                "specialization and invocation order preserve texels"
++            );
+         }
+-        assert_eq!(runs[0], runs[1], "order independent");
+         runs.swap_remove(0)
+     }
+ }

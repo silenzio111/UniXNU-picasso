@@ -5,6 +5,7 @@ Usage: scripts/build-wf-payload.sh TAG ADDON [extra kernel args...]
 Inputs: DATA_RAMDISK, FD, OWNER_TRUST, UNIXNU_KERNELCACHE, UNIXNU_UEFI,
 UNIXNU_EDK2, UNIQUE_CHIP_ID. Optional memory overrides: OWNED_MEMORY, DRAM_SIZE.
 GRID=0 omits sheng-display-grid=10. No kernel or firmware rebuild is performed.
+WF_TOUCH_STAGE=0..4 overrides the experimental touch-probe stage (default 4).
 """
 import os
 from pathlib import Path
@@ -70,8 +71,11 @@ def main():
     # 1000-byte limit.
     # sheng-touch-hid is left out: NativeHidInput's touchEnabled defaults to true when the argument is
     # absent (its PE_parse_boot_argn call), so the 16 bytes go to experiment arguments instead.
+    touch_stage = os.environ.get('WF_TOUCH_STAGE', '4')
+    if touch_stage not in ('0', '1', '2', '3', '4'):
+        raise ValueError('WF_TOUCH_STAGE must be an integer from 0 through 4')
     args = ['sheng-cpufreq=4', 'sheng-gpu=4', 'sheng-gpu-metal=1', 'sheng-gpu-addon=1',
-            'sheng-touch=4']
+            'sheng-touch=' + touch_stage]
     if os.environ.get('GRID', '1') != '0':
         args += ['sheng-display-grid=10']
     args += extra

@@ -1,0 +1,80 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/graphics.rs b/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+index c5e5f46..5aa9426 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+@@ -10,8 +10,8 @@
+ //! list topology where the pipeline makes the topology and restart dynamic and each draw records
+ //! its own ([`keyed_assembly`]), the compatible render pass's formats and samples, the encoder's
+ //! fixed-function state the pipeline does not make dynamic, and the pass's sample positions
+-//! (`sample_positions.rs`). In a pass whose draws fetch through input attachments, every pipeline
+-//! orders its color attachment accesses by rasterization (`framebuffer_fetch.rs`). A mesh pipeline
++//! (`sample_positions.rs`). A pipeline that fetches through input attachments orders its reads
++//! after earlier color writes by rasterization (`framebuffer_fetch.rs`). A mesh pipeline
+ //! has no vertex input and no input assembly; its key's topology only enables the depth bias
+ //! (`render/mesh.rs`). An emulated mesh function's pipeline leaves its compute stage out, which a
+ //! pipeline of its own runs (`objects.rs`), and draws its synthesized vertex stage's list of the
+@@ -32,6 +32,18 @@ use metal2vulkan::metal::state::DepthStencilState;
+ use metal2vulkan::pipeline::{RenderPipeline, VertexStride};
+ use std::sync::atomic::AtomicBool;
+ 
++// The subpass advertises support; only a pipeline that reads needs the dependency.
++fn color_order_flags(pass_supports_fetch: bool, reads_ordered: bool) -> Result<vk::PipelineColorBlendStateCreateFlags, Error> {
++    if reads_ordered && !pass_supports_fetch {
++        return Err(internal("a pipeline fetching in rasterization order outside a pass that does"));
++    }
++    Ok(if reads_ordered {
++        vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
++    } else {
++        vk::PipelineColorBlendStateCreateFlags::empty()
++    })
++}
++
+ /// What one `VkPipeline` of a render variant is made from, beside the variant.
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+ pub(crate) struct GraphicsKey {
+@@ -808,20 +820,11 @@ impl VariantObjects {
+                 }
+             })
+             .collect();
+-        // In a pass whose draws fetch through input attachments every pipeline orders its color
+-        // attachment accesses by rasterization (`framebuffer_fetch.rs`), so a fetch reads what an
+-        // earlier fragment of any pipeline wrote.
+-        if graphics.rasterization_order_attachment_access && !key.pass.fetch_inputs {
+-            return Err(internal(
+-                "a pipeline fetching in rasterization order outside a pass that does",
+-            ));
+-        }
+-        let blend_flags = match key.pass.fetch_inputs {
+-            true => {
+-                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
+-            }
+-            false => vk::PipelineColorBlendStateCreateFlags::empty(),
+-        };
++        // The reading pipeline orders its input reads after all earlier color writes
++        // (Vulkan, VkPipelineColorBlendStateCreateFlagBits); a writer that never
++        // fetches needs no extra ordering. On Turnip sysmem that extra ordering
++        // otherwise forces FLUSH_PER_OVERLAP_AND_OVERWRITE for ordinary draws.
++        let blend_flags = color_order_flags(key.pass.fetch_inputs, graphics.rasterization_order_attachment_access)?;
+         Ok(GraphicsContent {
+             dynamic,
+             bindings,
+@@ -1044,6 +1047,19 @@ impl VariantObjects {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn ordinary_draws_do_not_order_unused_input_attachments() {
++        assert!(super::color_order_flags(false, false).unwrap().is_empty());
++        assert!(super::color_order_flags(true, false).unwrap().is_empty());
++    }
++
++    #[test]
++    fn fetching_draws_keep_the_dependency_and_require_subpass_support() {
++        use ash::vk::PipelineColorBlendStateCreateFlags as Flags;
++        assert!(super::color_order_flags(true, true).unwrap() == Flags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT);
++        assert!(super::color_order_flags(false, true).is_err());
++    }
++
+     use super::FixedState;
+     use metal2vulkan::metal::state::{depth_stencil_state, DepthStencilDescriptor};
+     use metal2vulkan::metal::CompareFunction;
