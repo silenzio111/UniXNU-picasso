@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "PicassoRecord.h"
-// One-time replacement journal, outside Data. Pending is durable before reset;
-// complete is durable before publishing Data. A complete journal NEVER grants
-// reset again, including after a damaged header or a different seed.
+// Per-boot replacement journal, outside Data. Pending is durable before reset;
+// complete is durable before publishing Data. A completed record can start a
+// new reset only when this boot explicitly requests replacement.
 namespace picasso_data_init {
 constexpr uint32_t identityBytes=88, payloadBytes=identityBytes+4;
 struct Journal {
@@ -23,7 +23,14 @@ struct Journal {
         }
         if(state!=1 || record.length!=payloadBytes || memcmp(saved,identity,identityBytes))return 0;
         uint32_t phase=picasso_record::u32(saved+identityBytes);
-        if(phase==2){complete=true;return 2;}
+        if(phase==2) {
+            if(!authorized){complete=true;return 2;}
+            // Arm this boot before changing the Data overlay. If power fails
+            // here, the previous completed slot still provides recovery.
+            picasso_record::put32(payload+identityBytes,1);
+            if(!record.save(ops,payload,payloadBytes,scratch))return 0;
+            pending=true;return 1;
+        }
         if(phase!=1 || !authorized)return 0;
         pending=true;return 1;
     }

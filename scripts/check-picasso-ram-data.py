@@ -131,7 +131,7 @@ def main():
         assert result['logical_bytes'] == data.DATA_BYTES
         assert result['raw_sha256'] == digest.hexdigest()
 
-    passes('20 GiB logical empty disk hashes without dense allocation', verify_sparse)
+    passes(f'{data.DATA_GIB} GiB logical empty disk hashes without dense allocation', verify_sparse)
 
     staged = out / 'staged-budget'
     staged.mkdir()

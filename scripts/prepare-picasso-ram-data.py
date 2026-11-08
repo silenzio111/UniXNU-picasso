@@ -23,15 +23,21 @@ import uuid
 from picasso_target import OS_SHA256, LAUNCHD_SHA256, BUILD
 
 
-# build154 restored 487 MiB of apps, then exhausted its 1 GiB Data volume.
-# Allow the five 128 MiB swap files plus wallpaper/LS caches and transactions.
-# Changed pages live in UFS; the 20 GiB logical size is not a RAM reservation.
-DATA_BYTES = 20 * 1024**3
+# Changed pages live in UFS; the logical size is not a RAM reservation.
+# The board now targets 60 GiB. PICASSO_DATA_GIB=20 remains available for the
+# qualified baseline and must be carried through every seed/check/build step.
+try:
+    DATA_GIB = int(os.environ.get('PICASSO_DATA_GIB', '60'))
+except ValueError as error:
+    raise ValueError('PICASSO_DATA_GIB must be an integer GiB value') from error
+if DATA_GIB not in (20, 60):
+    raise ValueError('PICASSO_DATA_GIB must be 20 or 60')
+DATA_BYTES = DATA_GIB * 1024**3
 STAGED_RUNTIME_RESERVE = 512 * 1024**2
 STAGED_METADATA_BYTES = 8192
 PAGE = 4096
 MAX_PACKED = 4 * 1024**2
-MAX_LOGICAL = 20 * 1024**3  # Above 2 GiB requires the guarded persistent store.
+MAX_LOGICAL = DATA_BYTES  # Above 2 GiB requires the guarded persistent store.
 DATA_UUID_KEY = 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID'
 OFFLINE_POLICY_DIR = 'db/com.apple.xpc.launchd'
 # Jobs the offline policy may never disable: what the path to SpringBoard waits on or what many
@@ -332,7 +338,7 @@ def inspect_packed(path, raw=None):
     """Validate DBRDISK1 and hash its reconstruction, optionally checking raw bytes.
 
     The 4 MiB input cap reserves space in Picasso's 60 MiB FAT payload. Logical
-    media above 2 GiB uses the guarded persistent store, up to 20 GiB.
+    media above 2 GiB uses the guarded persistent store, up to DATA_GIB GiB.
     """
     path = Path(path)
     size = path.stat().st_size
@@ -490,7 +496,7 @@ def prepare(tree, source, output, config):
     pack(image, packed)
     packed_info = inspect_packed(packed, raw=image)
     if packed_info['logical_bytes'] != DATA_BYTES:
-        raise ValueError('Expected exactly 20 GiB of logical developer Data')
+        raise ValueError(f'Expected exactly {DATA_GIB} GiB of logical developer Data')
     manifest_path = output / 'source-var-manifest.json'
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     files = [entry for entry in manifest.values() if entry['type'] == 'file']

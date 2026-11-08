@@ -108,7 +108,7 @@ static unsigned run() {
 }
 namespace InitTest {
 static Medium medium;
-static struct {uint64_t first,last,imageBytes;uint32_t headerCrc,entriesCrc;} gStoreGeometry={2883584,15330298,8380219392ULL,0x3c17a352,0xd82988c2};
+static struct {bool valid;uint64_t first,last,imageBytes;uint32_t headerCrc,entriesCrc;} gStoreGeometry={true,2883584,15330298,8380219392ULL,0x3c17a352,0xd82988c2};
 static uint64_t gStoreRegionFirst=9825114,gStoreRegionBlocks=5243041;
 static constexpr uint64_t kLogReserveBlocks=8192,kExportBlocks=65536;
 static picasso_data_init::Journal gPicassoDataInit;
@@ -124,6 +124,7 @@ struct PicassoRecordOps {
     bool write(uint64_t b,uint32_t n,const void *p){return medium.write(b,n,p);}
     bool sync(){return medium.sync();}
 };
+#include "init-helpers.inc"
 #include "init-begin.inc"
 #include "init-finish.inc"
 static unsigned run(){
@@ -136,10 +137,10 @@ static unsigned run(){
     Medium pending=medium;
     assert(picasso_data_init_begin(5242880,seed)==1 && picasso_data_init_finish());++cases;
     Medium completed=medium;auto writes=medium.writes;
-    // A remaining replacement bootarg cannot reset an already published disk.
-    assert(picasso_data_init_begin(5242880,seed)==2 && picasso_data_init_finish());writes=medium.writes;++cases;
+    // Each authorized boot arms a new reset, even after a prior completion.
+    assert(picasso_data_init_begin(5242880,seed)==1 && picasso_data_init_finish());writes=medium.writes;++cases;
     seed[0]^=1;assert(!picasso_data_init_begin(5242880,seed) && medium.writes==writes);seed[0]^=1;++cases;
-    authorized=false;assert(picasso_data_init_begin(5242880,seed)==2);authorized=true;++cases;
+    authorized=false;assert(picasso_data_init_begin(5242880,seed)==2 && medium.writes==writes);authorized=true;++cases;
     for(unsigned step=1;step<=6;++step)for(bool tear:{false,true}) {
         medium=pending;assert(picasso_data_init_begin(5242880,seed)==1);
         medium.fail=medium.operations+step;medium.tear=tear;
@@ -155,7 +156,7 @@ static unsigned run(){
     }
     for(unsigned slot=0;slot<2;++slot) {
         medium=completed;medium.disk[15256581+slot*2][0]^=1;
-        assert(picasso_data_init_begin(5242880,seed)==2 && picasso_data_init_finish());++cases;
+        assert(picasso_data_init_begin(5242880,seed)==1 && picasso_data_init_finish());++cases;
     }
     medium=completed;
     // Crash during Data reset: journal stays pending until overlay is durable.
@@ -183,6 +184,17 @@ static unsigned run(){
     // cannot be made fresh just because the boot argument remains set.
     data.disk[0][60]^=1;auto before=data.writes;persist::Overlay broken;
     assert(broken.open(data,5242880,seed,false,bits.data())==persist::Open::Kept && data.writes==before);++cases;
+    // Exercise the exact 60 GiB managed window without allocating its pages.
+    medium=Medium{};medium.limit=30944250;
+    gStoreGeometry={true,2883584,30944250,8380219392ULL,0x3c17a352,0xd82988c2};
+    const uint64_t pages60=(60ULL<<30)/4096;
+    gStoreRegionBlocks=picassoDataWindowBlocks(pages60);
+    gStoreRegionFirst=30944251-262144-gStoreRegionBlocks;
+    assert(pages60==15728640 && gStoreRegionBlocks==15729121 && gStoreRegionFirst==14952986);++cases;
+    assert(picasso_data_init_begin(pages60,seed)==1 && picasso_data_init_finish());++cases;
+    assert(picasso_data_init_begin(pages60,seed)==1 && picasso_data_init_finish());++cases;
+    gStoreGeometry={true,2883584,15330298,8380219392ULL,0x3c17a352,0xd82988c2};
+    gStoreRegionFirst=9825114;gStoreRegionBlocks=5243041;
     return cases;
 }
 }
@@ -362,15 +374,15 @@ static unsigned run() {
         if(boot==3)store.disk[0][60]^=1;
         auto before=store.writes;
         NativeRamBlock::startPersistent(&ram,0);
-        if(boot<2) {
+        if(boot!=2) {
             assert(ram.online && ram.direct && !ram.volatileFallback && publications==1 && native_ram_block_ready==1);
-            assert(native_data_persist_state==(boot?2U:3U));
+            assert(native_data_persist_state==3U);
             uint64_t base=9,size=0;uint8_t identity[32];
             assert(ram.seedInfo(&base,&size,identity) && base==0 && size==(20ULL<<30));
-            Buffer b;b.data.assign(4096,boot?0:0x71);bool error=false;NativeRamBlock::StoreOps ops;
+            Buffer b;b.data.assign(4096,boot==0?0x71:0);bool error=false;NativeRamBlock::StoreOps ops;
             assert(directDiskIO(ram.big,ram.overlay,ops,ram.stage,32,boot==0,(20ULL<<30)-4096,4096,b,&error)==4096 && !error);
-            for(auto v:b.data)assert(v==0x71);
-            if(boot)assert(store.writes==before);
+            if(boot==0)assert(store.writes>before);
+            else {for(auto v:b.data)assert(v==0x31);assert(store.writes>before);}
         } else {
             assert(!ram.online && !ram.direct && !ram.volatileFallback && !publications && native_ram_block_ready==2);
             assert(store.writes==before);

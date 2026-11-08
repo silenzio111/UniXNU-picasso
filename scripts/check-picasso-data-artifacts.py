@@ -139,26 +139,35 @@ def verify_payload_policy(path, packed, preparation, identity, spec, jobs, polic
 def check(work, tree, output):
     board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
     spec = board['payload']
+    preparation = runpy.run_path(str(ROOT / 'scripts/prepare-picasso-ram-data.py'))
     require(spec['size_mib'] == 60, 'Picasso payload must be 60 MiB')
     require(spec['adt'].get('packed_data_ramdisk') is True, 'Packed Data ADT mode required')
     require(spec['adt'].get('persistent_data') is True and spec['adt'].get('unprotected_developer_data') is True,
             'Require explicit unprotected developer Data')
     require('sheng-data-persist=2' in spec['kernel_args'] and 'picasso-data-init-blank=1' in spec['kernel_args'],
             'Missing persistent Data policy')
+    capacity_args = [arg.partition('=')[2] for arg in spec['kernel_args']
+                     if arg.startswith('picasso-data-max-gib=')]
+    require(len(capacity_args) == 1 and capacity_args[0].isdigit() and
+            int(capacity_args[0]) >= preparation['DATA_GIB'],
+            'UFS Data capacity cap is below the selected seed size')
+    require(spec['kernel_args'].count('picasso-data-replace=1') == 1 and
+            'picasso-data-replace-20g=1' not in spec['kernel_args'],
+            'Require the geometry-bound per-boot Data replacement policy')
     for argument in spec['kernel_args']:
         require(argument.split('=')[0] not in ('sheng-data-reset', 'sheng-log'),
                 'Reset and legacy unguarded log are forbidden')
 
     seed_dir = work / 'ram-data'
     seed = json.loads((seed_dir / 'seed.json').read_text())
-    preparation = runpy.run_path(str(ROOT / 'scripts/prepare-picasso-ram-data.py'))
     inspect = preparation['inspect_packed']
     packed = inspect(seed_dir / 'data.dbrdisk')
     require(seed['schema'] == 'picasso-ram-data-v1', 'Unknown Data report')
     for key in ('logical_bytes', 'packed_bytes', 'packed_sha256', 'raw_sha256',
                 'page_size', 'extent_count', 'seed_identity_sha256'):
         require(seed[key] == packed[key], f'Data report mismatch: {key}')
-    require(packed['logical_bytes'] == preparation['DATA_BYTES'], 'Expected 20 GiB sparse logical disk')
+    require(packed['logical_bytes'] == preparation['DATA_BYTES'],
+            f'Expected {preparation["DATA_GIB"]} GiB sparse logical disk')
     require(packed['packed_bytes'] <= 4 * 1024**2, 'Packed seed exceeds its memory/payload budget')
     require(seed['persistent'] is False and seed['ownership_preserved'] is True
             and seed['os_inputs_modified'] is False, 'Unsafe seed provenance')
@@ -209,7 +218,7 @@ def check(work, tree, output):
     require('_native_ram_block_volume_seed' in symbols, 'Kernel lacks the RAM volume provider')
     require('_native_ufs_store_open' in symbols, 'Kernel lacks its UFS provider')
     require('_picasso_data_init_begin' in symbols and '_picasso_data_init_finish' in symbols,
-            'Kernel lacks the one-time 20 GiB initialization journal')
+            'Kernel lacks the per-boot large-Data initialization journal')
     ram = tree / 'build/native-ram-block'
     ufs = tree / 'build/native-ufs'
     imports = json.loads((ram / 'storage-imports.json').read_text())

@@ -70,8 +70,8 @@
 +  // earlier boots changed back into the sparse disk, and from then on write changed pages through.
 +  // Only an unrecognized, nonempty 4 GiB window can use the bounded volatile seed fallback.
 +  // Valid foreign seeds, damaged headers and I/O failures remain unavailable.
-+  // Only an entirely zero window may be initialized; nonempty stores are preserved.
-+  // Picasso never replaces a nonempty store, even if a stale reset bootarg is supplied.
++  // Managed Picasso Data is reset by its geometry-bound journal on every boot.
++  // The journal must be durable before the overlay is touched.
 +  static bool discardRequested() { return false; }
 +  static bool initializeBlankRequested() { uint32_t v=0; return PE_parse_boot_argn("picasso-data-init-blank", &v, sizeof v) && v==1; }
 +  static bool acceptsVolatileFallback(unsigned mode,persist::Open result,const persist::Overlay &candidate,unsigned gpt) {
@@ -130,8 +130,8 @@
 -        StoreOps ops;
 -        persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
 +        StoreOps ops;ops.scanProgress=true;
-+        // A 20 GiB replacement must first acquire its persistent one-time
-+        // journal. Complete journals allow resume only, never another reset.
++        // Managed Data must acquire its persistent per-boot journal before
++        // reset. Identity, geometry and GPT checks must all match.
 +        bool managed20 = pages == 5242880;
 +        int initPhase = managed20 && mode==2 && overlayBits && stage &&
 +                        &picasso_data_init_begin && &picasso_data_init_finish ?
@@ -152,7 +152,7 @@
            overlay.active = false;
 -          IOLog("NativeRamBlock: the persistent store holds no Data of this seed (header %d); kept, Data runs from the seed: "
 -                "use Install and boot to start it over\n", overlay.header);
-+          IOLog("PICASSO_DATASTORE kept header=%d; unknown/foreign contents preserved; automatic reset disabled\n",overlay.header);
++          IOLog("PICASSO_DATASTORE kept header=%d; unknown/foreign contents preserved; managed reset unavailable\n",overlay.header);
          } else if (result == persist::Open::Fresh) {
            native_data_persist_state = 3;
 @@ -122,4 +186,10 @@

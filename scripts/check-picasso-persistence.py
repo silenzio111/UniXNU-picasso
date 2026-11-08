@@ -37,6 +37,9 @@ def main():
         (out/(name+'.inc')).write_text(extractor.extract(ram,signature))
     (out/'aux-claim.inc').write_text(extractor.extract((ROOT/'drivers/NativeUfs/PicassoPersistence.h').read_text(),'static bool picassoAuxClaim('))
     persistence=(ROOT/'drivers/NativeUfs/PicassoPersistence.h').read_text()
+    (out/'init-helpers.inc').write_text(
+        extractor.extract(persistence,'static uint64_t picassoDataWindowBlocks (') +
+        extractor.extract(persistence,'static bool picassoDataReplaceRequested ('))
     for name,signature in [('init-begin','extern "C" int picasso_data_init_begin('),
                            ('init-finish','extern "C" int picasso_data_init_finish(')]:
         (out/(name+'.inc')).write_text(extractor.extract(persistence,signature).replace('extern "C" ',''))
@@ -62,7 +65,7 @@ def main():
     (api/'string.h').write_text('#pragma once\n#include <stddef.h>\nextern "C" {void *memcpy(void *,const void *,size_t);void *memset(void *,int,size_t);int memcmp(const void *,const void *,size_t);int strcmp(const char *,const char *);size_t strlen(const char *); }\n')
     body=out/'records-kernel.cpp'
     body.write_text('#include "picasso-records-kernel-api.h"\n#include "PicassoPersistence.h"\nbool qualification(uint64_t first,uint64_t blocks){return picassoAuxClaim(first,blocks); }\n')
-    cmd=[cc,'-target','arm64-apple-ios17.0','-std=c++17','-ffreestanding','-fno-exceptions','-fno-rtti','-fno-threadsafe-statics','-mgeneral-regs-only','-Wall','-Wextra','-Werror',
+    cmd=[cc,'-target','arm64-apple-ios17.0','-std=c++17','-ffreestanding','-fno-exceptions','-fno-rtti','-fno-threadsafe-statics','-mgeneral-regs-only','-Wall','-Wextra','-Werror','-Wno-error=incompatible-sysroot',
          '-I',str(api),'-I',str(ROOT/'scripts/tests'),'-I',str(ROOT/'drivers/NativeUfs'),'-c',str(body),'-o',str(out/'records-kernel.o')]
     result=subprocess.run(cmd,capture_output=True,text=True)
     (out/'records-kernel.log').write_text(result.stdout+result.stderr)
@@ -74,5 +77,5 @@ def main():
     (out/'ram-kernel.log').write_text(result.stdout+result.stderr)
     if result.returncode:raise RuntimeError(f'Failed ARM64 RamBlock integration; see {out}')
     (out/'results.json').write_text(json.dumps(dict(scope=__doc__,passed=True,runs=runs,hardware_tested=False,source_sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [ROOT/'drivers/NativeUfs/PicassoRecord.h',ROOT/'drivers/NativeUfs/PicassoDataInit.h',ROOT/'drivers/NativeUfs/PicassoPersistence.h',ROOT/'patches/picasso-native-ram-block-mode1-guard.patch',ROOT/'scripts/tests/picasso-persistence-host.cpp']}),indent=2)+'\n')
-    print('PASS: 4/20 GiB direct Data and double-buffered persistent records')
+    print('PASS: direct large-Data and double-buffered persistent records')
 if __name__=='__main__':main()

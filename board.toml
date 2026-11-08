@@ -286,8 +286,10 @@ kernel_args = [
   "picasso-aks-state=1",
   "sheng-data-persist=2",
   "picasso-data-init-blank=1",
-  # One-time 20 GiB replacement; persistent journal prevents subsequent resets.
-  "picasso-data-replace-20g=1",
+  # 60 GiB logical seed; changed pages remain UFS-backed, not RAM-reserved.
+  "picasso-data-max-gib=60",
+  # Reset the managed Data overlay every boot; a journal makes each reset crash-safe.
+  "picasso-data-replace=1",
   "picasso-persist-records=1",
   # Software refresh notifications only; panel timing remains firmware-owned.
   "sheng-vsync=60",

@@ -70,14 +70,27 @@ static void picassoLogThread(void *,wait_result_t) {
     thread_terminate(current_thread());
 }
 }
-// Exact Picasso layout measured in build164. Root authentication and both GPT
-// CRC checks still precede initialization. No writes to the root or GPT.
+// The journal binds the actual GPT/root/window geometry and seed identity.
+// Root authentication and both GPT CRC checks still precede initialization.
+// No writes to the root or GPT.
+static uint64_t picassoDataWindowBlocks (uint64_t pages)
+{
+    return pages + (pages + 32767) / 32768 + 1;
+}
+static bool picassoDataReplaceRequested ()
+{
+    uint32_t request = 0;
+    if (PE_parse_boot_argn("picasso-data-replace",&request,sizeof(request)))
+        return request == 1;
+    // Keep old 20 GiB images bootable while the board moves to the generic
+    // spelling. This fallback does not change the journal identity.
+    return PE_parse_boot_argn("picasso-data-replace-20g",&request,sizeof(request)) && request == 1;
+}
 extern "C" int picasso_data_init_begin(uint64_t pages,const uint8_t seed[32]) {
-    uint32_t request=0;PE_parse_boot_argn("picasso-data-replace-20g",&request,sizeof(request));
-    if(!seed || pages!=5242880 || gStoreRegionBlocks!=5243041 || gStoreRegionFirst!=9825114 ||
-       gStoreGeometry.first!=2883584 || gStoreGeometry.last!=15330298 ||
-       gStoreGeometry.imageBytes!=8380219392ULL || reserveBlocks()!=262144 ||
-       gStoreGeometry.headerCrc!=0x3c17a352 || gStoreGeometry.entriesCrc!=0xd82988c2 ||
+    const uint64_t blocks = picassoDataWindowBlocks(pages);
+    const uint64_t expectedFirst = gStoreGeometry.last + 1 - reserveBlocks() - blocks;
+    if(!seed || !pages || gStoreRegionBlocks!=blocks || gStoreRegionFirst!=expectedFirst ||
+       !gStoreGeometry.valid || reserveBlocks()>=gStoreGeometry.last-gStoreGeometry.first+1 ||
        native_ufs_store_gpt_check() || !picassoRecordWindowOpen())return 0;
     uint8_t identity[picasso_data_init::identityBytes]={};
     picasso_record::put64(identity,gStoreGeometry.first);
@@ -91,7 +104,7 @@ extern "C" int picasso_data_init_begin(uint64_t pages,const uint8_t seed[32]) {
     memcpy(identity+56,seed,32);
     PicassoRecordOps ops;
     uint64_t marker=gStoreGeometry.last+1-kLogReserveBlocks-kExportBlocks+10;
-    int phase=gPicassoDataInit.begin(ops,marker,identity,request==1,gPicassoInitScratch,gPicassoInitSaved);
+    int phase=gPicassoDataInit.begin(ops,marker,identity,picassoDataReplaceRequested(),gPicassoInitScratch,gPicassoInitSaved);
     IOLog("PICASSO_DATA_INIT phase=%d first=%llu blocks=%llu marker=%llu\n",phase,gStoreRegionFirst,gStoreRegionBlocks,marker);
     return phase;
 }

@@ -1,4 +1,4 @@
-# Picasso 20 GiB developer Data
+# Picasso developer Data (60 GiB current)
 
 The owner authorized replacing the old Data on 2026-11-06. This is unencrypted
 development storage. It does not implement keybags, passcodes or secure erasure.
@@ -6,29 +6,30 @@ No host tool in this change boots, flashes or writes the phone.
 
 ## Allocation and initialization
 
-The measured build164 LUN 0 uses 4096-byte blocks, userdata 2883584..15330298,
-root image 8380219392 bytes, GPT CRCs 3c17a352/d82988c2. These values and the
-authenticated root must match before replacement is allowed.
+The current image uses the measured LUN 0 geometry below with 4096-byte blocks.
+The journal binds the authenticated root, GPT CRCs, exact window, page count and
+Setup seed before replacement is allowed. `PICASSO_DATA_GIB=20` remains available
+for the earlier seed size; the board configuration selects 60 GiB.
 
 | Region | First LBA | Last LBA | Size |
 | --- | ---: | ---: | ---: |
 | Root image | 2883584 | 4929535 | 8380219392 bytes |
-| Auxiliary cache | 9759578 | 9825113 | 256 MiB |
-| Data overlay | 9825114 | 15068154 | 20 GiB + 644 KiB |
-| Existing tail reserve | 15068155 | 15330298 | 1 GiB |
-| NVRAM record | 15256571 | 15256576 | 24 KiB |
-| Auxiliary owner | 15256577 | 15256580 | 16 KiB |
-| Initialization journal | 15256581 | 15256584 | 16 KiB |
-| Console record | 15322107 | 15322236 | 520 KiB |
+| Auxiliary cache | 14887450 | 14952985 | 256 MiB |
+| Data overlay | 14952986 | 30682106 | 15729121 blocks |
+| Existing tail reserve | 30682107 | 30944250 | 1 GiB |
+| NVRAM record | 30870523 | 30870528 | 24 KiB |
+| Auxiliary owner | 30870529 | 30870532 | 16 KiB |
+| Initialization journal | 30870533 | 30870536 | 16 KiB |
+| Console record | 30936059 | 30936188 | 520 KiB |
 
-Data is 5242880 pages plus one header and 160 bitmap blocks. The generic
+Data is 15728640 pages plus one header and 480 bitmap blocks. The generic
 quarter-partition cap is replaced by this explicit maximum; partition/root
-guard checks and per-command write windows remain. There is no 20 GiB RAM
-allocation: the immutable packed seed and a 640 KiB bitmap back direct UFS I/O.
-The 4 GiB volatile fallback remains a legacy path and cannot serve 20 GiB.
+guard checks and per-command write windows remain. There is no 20 GiB or
+60 GiB RAM allocation: the approximately 1 MiB packed seed and a 1.875 MiB
+bitmap back direct UFS I/O. The 4 GiB volatile fallback remains a legacy path.
 
-`picasso-data-replace-20g=1` permits creation of a journal only in an entirely
-blank four-block journal window. The record binds the partition, root length,
+`picasso-data-replace=1` permits a per-boot reset only after the four-block
+journal has been created and its identity matches. The record binds the partition, root length,
 GPT CRCs, Data location, page count and exact Setup seed SHA256. It uses the
 existing two-slot CRC/FUA record format, kind 4, 4096-byte slot payload capacity.
 Its 92-byte payload has five geometry fields (40 bytes plus two CRCs), page count
@@ -43,7 +44,8 @@ Otherwise a damaged complete slot could revive an obsolete pending record.
 Completion refreshes both slots on a later resume as well.
 
 An interrupted pending reset can restart because Data has never been published.
-A complete record allows **resume only**; a changed seed, damaged Data header,
+Every authorized boot renews the journal to `pending` before resetting the
+overlay, then writes `complete` before publication. A changed seed, damaged
 foreign journal or I/O/GPT failure is refused. A torn first journal with no
 valid slot is also refused; it is never inferred to be empty. Such errors need
 inspection, not repeated formatting. NVRAM/console startup shares the already
@@ -70,9 +72,9 @@ identity, native macOS APFS checks and kernel UUID checks remain required.
 
 ## Device acceptance still required
 
-First boot should report `PICASSO_DATA_INIT phase=1`, `complete=1`, Data state 3,
-`ready=1 direct=1 volatile=0`, and a successful owner mount. Next boot should
-report phase 2, state 2, the same UUID/seed, and retain a file or changed setting.
+Every boot should report `PICASSO_DATA_INIT phase=1`, `complete=1`, Data state 3,
+`ready=1 direct=1 volatile=0`, and a successful owner mount. A changed file or
+setting from a previous boot must be absent after the next boot.
 Check NVRAM generations, console records, and auxiliary qualification separately.
 Host tests do not establish APFS power-loss recovery or device performance.
 

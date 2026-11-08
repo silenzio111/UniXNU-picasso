@@ -5,7 +5,7 @@
 #undef main
 #include <cstdlib>
 
-static uint32_t testMode, testReserveMiB, testLog;
+static uint32_t testMode, testReserveMiB, testLog, testDataMaxGiB = 20;
 static bool PE_parse_boot_argn(const char *name, void *value, unsigned size)
 {
   assert(size == sizeof(uint32_t));
@@ -13,6 +13,7 @@ static bool PE_parse_boot_argn(const char *name, void *value, unsigned size)
   if (!strcmp(name, "sheng-data-persist")) result = testMode;
   else if (!strcmp(name, "sheng-log-reserve")) result = testReserveMiB;
   else if (!strcmp(name, "sheng-log")) result = testLog;
+  else if (!strcmp(name, "picasso-data-max-gib")) result = testDataMaxGiB;
   else return false;
   memcpy(value, &result, size);
   return true;
@@ -77,7 +78,7 @@ static void checkWindowOrders()
 
 static void checkBoardApis()
 {
-  constexpr uint64_t partition = 16ULL * 1024 * 1024; // 64 GiB, in 4 KiB blocks.
+  constexpr uint64_t partition = 32ULL * 1024 * 1024; // 128 GiB, in 4 KiB blocks.
   constexpr uint64_t image = 2ULL * 1024 * 1024;     // 8 GiB root image.
   const uint64_t reserve = uint64_t(testReserveMiB) * 256;
   const char *why = nullptr;
@@ -157,7 +158,20 @@ static void checkBoardApis()
     assert(native_ufs_export_blocks() == kExportBlocks);
     assert(!native_ufs_log_open(&first, &count, &why));
   }
-  puts("PASS: production persistence modes, 20 GiB/guard/reserve policy, aux capacity and all window opening orders; transport is a host fixture");
+  if (testMode) {
+    // Exercise the explicit 60 GiB policy cap with enough modeled userdata
+    // space for the root image and the default reserve.
+    testDataMaxGiB = 60;
+    geometry(partition, image);
+    const uint64_t pages = (60ULL << 30) / 4096;
+    const uint64_t blocks = pages + (pages + 32767) / 32768 + 1;
+    assert(native_ufs_store_open(blocks, &first, &why));
+    assert(gStoreRegionBlocks == blocks);
+    assert(first == gStoreGeometry.last + 1 - reserve - blocks);
+    assert(!native_ufs_store_open(blocks + 1, &first, &why));
+    testDataMaxGiB = 20;
+  }
+  puts("PASS: production persistence modes, 20/60 GiB guard/reserve policy, aux capacity and all window opening orders; transport is a host fixture");
 }
 
 int main(int argc, char **argv)

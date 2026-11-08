@@ -1,0 +1,28 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -154,15 +154,19 @@
+         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
+         stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
+         StoreOps ops;ops.scanProgress=true;
+-        // Managed Data must acquire its persistent per-boot journal before
+-        // reset. Identity, geometry and GPT checks must all match.
+-        bool managed20 = pages == 5242880;
+-        int initPhase = managed20 && mode==2 && overlayBits && stage &&
++        // Any persistent Data larger than the volatile 2 GiB path must first
++        // acquire its per-boot journal. The journal binds the actual pages,
++        // window and seed and is renewed on every authorized boot.
++        // Keep the qualified 4 GiB fallback path intact; the journal is for
++        // the 20 GiB and larger direct-storage profiles.
++        bool managed = pages == ((20ULL << 30) / 4096) ||
++                       pages > ((4ULL << 30) / 4096);
++        int initPhase = managed && mode==2 && overlayBits && stage &&
+                         &picasso_data_init_begin && &picasso_data_init_finish ?
+                         picasso_data_init_begin(pages,seedHash) : 0;
+-        persist::Open result = overlayBits && stage && (!managed20 || initPhase) ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, managed20 ? initPhase==1 : discardRequested(), !managed20 && mode == 2 && initializeBlankRequested(), stage, kStagePages)
++        persist::Open result = overlayBits && stage && (!managed || initPhase) ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, managed ? initPhase==1 : discardRequested(), !managed && mode == 2 && initializeBlankRequested(), stage, kStagePages)
+                                                           : persist::Open::Failed;
+-        if(managed20 && (result==persist::Open::Fresh || result==persist::Open::Resumed) &&
++        if(managed && (result==persist::Open::Fresh || result==persist::Open::Resumed) &&
+            !picasso_data_init_finish()) {overlay.active=false;result=persist::Open::Failed;}
+         native_data_persist_header = static_cast<uint32_t>(overlay.header);
+         IOLog("PICASSO_DATASTORE blank-scan status=%u zero_blocks=%llu rel=%llu lba=%llu offset=%u crc32=%08x\n",
